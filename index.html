@@ -289,17 +289,25 @@ async function listFiles(){
     row.className = 'row';
     const label = document.createElement('span');
     label.textContent = it.name + ' – ' + mb(file.size);
+    const bDown = document.createElement('button');
+    bDown.textContent = 'Herunterladen';
+    bDown.onclick = () => {
+      const url = URL.createObjectURL(file);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = it.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      log('Download gestartet: ' + it.name + ' (' + mb(file.size) + '). Fortschritt in Safari oben rechts unter Downloads.');
+      setTimeout(() => URL.revokeObjectURL(url), 600000);
+    };
     const bSave = document.createElement('button');
-    bSave.textContent = 'Teilen / Sichern';
+    bSave.textContent = 'Teilen';
     bSave.onclick = async () => {
       const f = new File([file], it.name, { type: 'video/mp4' });
-      if (navigator.canShare && navigator.canShare({ files: [f] })) {
-        try { await navigator.share({ files: [f] }); return; } catch (e) { if (e.name === 'AbortError') return; log('Teilen ging nicht: ' + e.message); }
-      }
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(f);
-      a.download = it.name;
-      a.click();
+      if (!navigator.canShare || !navigator.canShare({ files: [f] })) { log('Teilen wird hier nicht unterstützt – bitte „Herunterladen“ benutzen.'); return; }
+      try { await navigator.share({ files: [f] }); } catch (e) { if (e.name !== 'AbortError') log('Teilen ging nicht: ' + e.message); }
     };
     const bDel = document.createElement('button');
     bDel.textContent = 'Löschen';
@@ -309,7 +317,7 @@ async function listFiles(){
       listFiles();
       showFree();
     };
-    row.append(label, bSave, bDel);
+    row.append(label, bDown, bSave, bDel);
     box.appendChild(row);
   }
 }
