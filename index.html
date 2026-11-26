@@ -299,8 +299,25 @@ async function listFiles(){
       document.body.appendChild(a);
       a.click();
       a.remove();
-      log('Download gestartet: ' + it.name + ' (' + mb(file.size) + '). Fortschritt in Safari oben rechts unter Downloads.');
+      log('Download gestartet: ' + it.name + ' (' + mb(file.size) + '). Safari bereitet die Datei vor – bei großen Videos kann das etwas dauern.');
       setTimeout(() => URL.revokeObjectURL(url), 600000);
+      // Anzeige, solange Safari die Datei vorbereitet. Safari meldet nicht, wann es fertig ist:
+      // Sobald Safari seinen Download-Dialog zeigt (Seite verliert den Fokus), oder spätestens nach 3 Minuten, wird zurückgesetzt.
+      const t0 = Date.now();
+      bDown.disabled = true;
+      const tick = setInterval(() => { bDown.textContent = 'Wird vorbereitet… ' + Math.round((Date.now() - t0) / 1000) + ' s'; }, 500);
+      bDown.textContent = 'Wird vorbereitet… 0 s';
+      const done = () => {
+        clearInterval(tick);
+        clearTimeout(limit);
+        window.removeEventListener('blur', done);
+        document.removeEventListener('visibilitychange', done);
+        bDown.disabled = false;
+        bDown.textContent = 'Herunterladen';
+      };
+      const limit = setTimeout(done, 180000);
+      window.addEventListener('blur', done);
+      document.addEventListener('visibilitychange', done);
     };
     const bSave = document.createElement('button');
     bSave.textContent = 'Teilen';
