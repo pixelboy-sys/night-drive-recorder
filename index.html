@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Night Drive Recorder</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#0b0d12;color:#e8e8ee;font:16px/1.4 -apple-system,system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px;padding:12px;align-items:end}
+label{display:flex;flex-direction:column;font-size:13px;color:#9aa3b2;gap:4px}
+select,button{font:inherit;font-size:16px;min-height:44px;padding:0 12px;border-radius:10px;border:1px solid #333a48;background:#1a1d26;color:#fff}
+button:disabled,select:disabled{opacity:.45}
+button.rec{background:#c4213b;border-color:#c4213b;min-width:150px;font-weight:600}
+button.rec.on{background:#fff;color:#c4213b}
+video{display:block;width:100%;max-height:60vh;background:#000}
+#stats{display:flex;flex-wrap:wrap;gap:20px;padding:12px;font-size:13px;color:#9aa3b2}
+#stats b{display:block;font-size:22px;color:#fff;font-variant-numeric:tabular-nums}
+#log{margin:0 12px;padding:10px;background:#000;border-radius:10px;font:12px/1.45 ui-monospace,monospace;max-height:200px;overflow:auto;white-space:pre-wrap}
+#files{padding:12px}
+#files h3{margin:8px 0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid #222733}
+.row span{flex:1 1 260px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header>
+  <button id="btnStart">Karte verbinden</button>
+  <label>Video<select id="selVideo"></select></label>
+  <label>Audio<select id="selAudio"></select></label>
+  <label>Format<select id="selCodec"></select></label>
+  <label>Bitrate<select id="selBitrate">
+    <option value="10000000">10 Mbit/s</option>
+    <option value="20000000">20 Mbit/s</option>
+    <option value="40000000" selected>40 Mbit/s</option>
+    <option value="60000000">60 Mbit/s</option>
+    <option value="100000000">100 Mbit/s</option>
+  </select></label>
+  <label>Vorschau<select id="selPreview"><option value="on">An</option><option value="off">Aus</option></select></label>
+  <button id="btnRec" class="rec" disabled>● Aufnahme</button>
+</header>
+<video id="preview" autoplay muted playsinline></video>
+<div id="stats">
+  <div>Dauer<b id="stDur">0:00:00</b></div>
+  <div>Größe<b id="stSize">0 MB</b></div>
+  <div>Ø Bitrate<b id="stRate">–</b></div>
+  <div>Signal<b id="stSignal">–</b></div>
+  <div>Speicherort<b id="stStore">–</b></div>
+  <div>Frei<b id="stFree">–</b></div>
+</div>
+<pre id="log"></pre>
+<div id="files"></div>
+<script>
+{
+const $ = id => document.getElementById(id);
+let stream = null, recorder = null, memChunks = null, bytes = 0, startTime = 0, timer = null, wakeLock = null;
+let writeQueue = Promise.resolve(), fileName = '', worker = null;
+const memFiles = new Map();
+
+function log(msg){
+  const t = new Date().toLocaleTimeString('de-DE');
+  $('log').textContent = t + '  ' + msg + '\n' + $('log').textContent;
+}
+window.addEventListener('error', e => log('FEHLER: ' + e.message));
+window.addEventListener('unhandledrejection', e => log('FEHLER: ' + ((e.reason && e.reason.message) || e.reason)));
+
+const mb = b => (b / 1048576).toFixed(b > 1073741824 ? 0 : 1) + ' MB';
+const fmt = s => { s = Math.floor(s); return Math.floor(s / 3600) + ':' + String(Math.floor(s / 60) % 60).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+
+// ---------- Formate ----------
+const codecCandidates = [
+  ['video/mp4;codecs=hvc1.1.6.L153.B0,mp4a.40.2', 'HEVC (H.265)'],
+  ['video/mp4;codecs=hvc1', 'HEVC (H.265)'],
+  ['video/mp4;codecs=avc1.640033,mp4a.40.2', 'H.264 High'],
+  ['video/mp4;codecs=avc1', 'H.264'],
+  ['video/mp4', 'MP4 (Standard)']
+];
+function fillCodecs(){
+  const sel = $('selCodec');
+  sel.innerHTML = '';
+  const seen = new Set();
+  for (const [type, name] of codecCandidates) {
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported(type) || seen.has(name)) continue;
+    seen.add(name);
+    const o = document.createElement('option');
+    o.value = type; o.textContent = name;
+    sel.appendChild(o);
+  }
+  if (!sel.options.length) log('Dieser Browser kann kein MP4 aufnehmen.');
+}
+
+// ---------- Geräte ----------
+async function listDevices(){
+  const devs = await navigator.mediaDevices.enumerateDevices();
+  const fill = (sel, kind, first) => {
+    const old = sel.value;
+    sel.innerHTML = first || '';
+    for (const d of devs.filter(d => d.kind === kind)) {
+      const o = document.createElement('option');
+      o.value = d.deviceId; o.textContent = d.label || kind;
+      sel.appendChild(o);
+    }
+    if ([...sel.options].some(o => o.value === old)) sel.value = old;
+  };
+  fill($('selVideo'), 'videoinput');
+  fill($('selAudio'), 'audioinput', '<option value="">Kein Ton</option>');
+}
+
+async function openStream(){
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  const vId = $('selVideo').value, aId = $('selAudio').value;
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { deviceId: vId ? { exact: vId } : undefined, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+    audio: aId ? { deviceId: { exact: aId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: { ideal: 2 } } : false
+  });
+  for (const t of stream.getTracks()) {
+    const n = t.kind === 'video' ? 'Video' : 'Audio';
+    t.onended = () => log(n + '-Signal beendet (' + t.label + ')');
+    t.onmute = () => log(n + '-Signal unterbrochen');
+    t.onunmute = () => log(n + '-Signal wieder da');
+  }
+  const vt = stream.getVideoTracks()[0];
+  const s = vt.getSettings();
+  $('stSignal').textContent = (s.width || '?') + '×' + (s.height || '?') + ' @ ' + (s.frameRate ? Math.round(s.frameRate) : '?');
+  log('Verbunden: ' + vt.label + ' – ' + $('stSignal').textContent + ' fps' + (stream.getAudioTracks()[0] ? ', Ton: ' + stream.getAudioTracks()[0].label : ', ohne Ton'));
+  applyPreview();
+  $('btnRec').disabled = false;
+}
+
+function applyPreview(){
+  $('preview').srcObject = ($('selPreview').value === 'on') ? stream : null;
+}
+
+$('btnStart').onclick = async () => {
+  try {
+    const tmp = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    tmp.getTracks().forEach(t => t.stop());
+    await listDevices();
+    for (const sel of [$('selVideo'), $('selAudio')]) {
+      const hit = [...sel.options].find(o => /hd60|elgato|capture|usb|uvc|hdmi/i.test(o.textContent));
+      if (hit) sel.value = hit.value;
+    }
+    await openStream();
+    try { if (navigator.storage.persist) log('Dauerhafter Speicher: ' + (await navigator.storage.persist() ? 'ja' : 'nein')); } catch (e) {}
+    showFree();
+  } catch (e) {
+    log('Kein Zugriff: ' + e.name + ' – ' + e.message);
+  }
+};
+$('selVideo').onchange = $('selAudio').onchange = () => { if (!recorder) openStream().catch(e => log('Fehler: ' + e.name + ' – ' + e.message)); };
+$('selPreview').onchange = applyPreview;
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  navigator.mediaDevices.addEventListener('devicechange', () => { log('Geräte haben sich geändert'); listDevices(); });
+}
+
+async function showFree(){
+  try {
+    const e = await navigator.storage.estimate();
+    $('stFree').textContent = mb(e.quota - e.usage);
+  } catch (err) { $('stFree').textContent = '?'; }
+}
+
+// ---------- Speichern direkt auf das iPad (Worker schreibt in den Browser-Speicher) ----------
+const workerCode = `
+let h = null, pos = 0;
+onmessage = async e => {
+  const m = e.data;
+  try {
+    if (m.cmd === 'open') {
+      const dir = await navigator.storage.getDirectory();
+      const fh = await dir.getFileHandle(m.name, { create: true });
+      h = await fh.createSyncAccessHandle();
+      h.truncate(0); pos = 0;
+    } else if (m.cmd === 'write') {
+      pos += h.write(new Uint8Array(m.buf), { at: pos });
+      h.flush();
+    } else if (m.cmd === 'close') {
+      h.flush(); h.close(); h = null;
+    }
+    postMessage({ ok: true });
+  } catch (err) {
+    postMessage({ err: err.name + ': ' + err.message });
+  }
+};`;
+
+function workerCall(msg, transfer){
+  return new Promise((res, rej) => {
+    worker.onmessage = e => e.data.err ? rej(new Error(e.data.err)) : res();
+    worker.postMessage(msg, transfer || []);
+  });
+}
+
+async function openWriter(){
+  bytes = 0;
+  fileName = 'nightdrive-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.mp4';
+  try {
+    if (!worker) worker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' })));
+    await workerCall({ cmd: 'open', name: fileName });
+    memChunks = null;
+    $('stStore').textContent = 'iPad';
+  } catch (e) {
+    memChunks = [];
+    $('stStore').textContent = 'Arbeitsspeicher';
+    log('Direkt speichern geht nicht (' + e.message + '). Nehme in den Arbeitsspeicher auf – nur für kurze Tests.');
+  }
+}
+
+async function saveChunk(blob){
+  if (memChunks) { memChunks.push(blob); return; }
+  const buf = await blob.arrayBuffer();
+  await workerCall({ cmd: 'write', buf }, [buf]);
+}
+
+// ---------- Aufnahme ----------
+async function startRec(){
+  await openWriter();
+  const opts = { mimeType: $('selCodec').value, videoBitsPerSecond: +$('selBitrate').value, audioBitsPerSecond: 256000 };
+  recorder = new MediaRecorder(stream, opts);
+  log('Aufnahme startet: ' + opts.mimeType + ', gewünscht ' + opts.videoBitsPerSecond / 1e6 + ' Mbit/s, Browser meldet ' + (recorder.videoBitsPerSecond ? recorder.videoBitsPerSecond / 1e6 + ' Mbit/s' : '?'));
+  recorder.ondataavailable = e => {
+    if (!e.data || !e.data.size) return;
+    bytes += e.data.size;
+    const blob = e.data;
+    writeQueue = writeQueue.then(() => saveChunk(blob)).catch(err => log('Schreibfehler: ' + err.message));
+  };
+  recorder.onerror = e => log('Recorder-Fehler: ' + ((e.error && (e.error.name + ' ' + e.error.message)) || 'unbekannt'));
+  recorder.onstop = finishRec;
+  recorder.start(1000);
+  startTime = Date.now();
+  timer = setInterval(updateStats, 500);
+  try { wakeLock = await navigator.wakeLock.request('screen'); }
+  catch (e) { log('Auto-Sperre konnte nicht verhindert werden – in den iPad-Einstellungen ausschalten.'); }
+  $('btnRec').textContent = '■ Stopp';
+  $('btnRec').classList.add('on');
+  for (const id of ['btnStart', 'selVideo', 'selAudio', 'selCodec', 'selBitrate']) $(id).disabled = true;
+}
+
+async function finishRec(){
+  clearInterval(timer);
+  updateStats();
+  await writeQueue;
+  if (memChunks) {
+    memFiles.set(fileName, new Blob(memChunks, { type: 'video/mp4' }));
+    memChunks = null;
+  } else {
+    try { await workerCall({ cmd: 'close' }); } catch (e) { log('Fehler beim Abschließen: ' + e.message); }
+  }
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  log('Gespeichert: ' + fileName + ' (' + mb(bytes) + ', ' + fmt((Date.now() - startTime) / 1000) + ')');
+  recorder = null;
+  $('btnRec').textContent = '● Aufnahme';
+  $('btnRec').classList.remove('on');
+  for (const id of ['btnStart', 'selVideo', 'selAudio', 'selCodec', 'selBitrate']) $(id).disabled = false;
+  listFiles();
+  showFree();
+}
+
+function updateStats(){
+  const s = (Date.now() - startTime) / 1000;
+  $('stDur').textContent = fmt(s);
+  $('stSize').textContent = mb(bytes);
+  $('stRate').textContent = s > 3 ? (bytes * 8 / s / 1e6).toFixed(1) + ' Mbit/s' : '–';
+}
+
+$('btnRec').onclick = () => {
+  if (recorder) recorder.stop();
+  else startRec().catch(e => { log('Start fehlgeschlagen: ' + e.name + ' – ' + e.message); recorder = null; });
+};
+
+// ---------- Aufnahmen-Liste ----------
+async function listFiles(){
+  const box = $('files');
+  box.innerHTML = '<h3>Aufnahmen</h3>';
+  const items = [];
+  try {
+    const dir = await navigator.storage.getDirectory();
+    for await (const [name, h] of dir.entries()) {
+      if (h.kind === 'file' && name.endsWith('.mp4')) items.push({ name, get: () => h.getFile(), del: () => dir.removeEntry(name) });
+    }
+  } catch (e) {}
+  for (const [name, blob] of memFiles) items.push({ name, get: async () => blob, del: async () => memFiles.delete(name) });
+  items.sort((a, b) => b.name.localeCompare(a.name));
+  if (!items.length) { box.innerHTML += '<p>Noch keine Aufnahmen.</p>'; return; }
+  for (const it of items) {
+    if (recorder && it.name === fileName) continue;
+    const file = await it.get();
+    const row = document.createElement('div');
+    row.className = 'row';
+    const label = document.createElement('span');
+    label.textContent = it.name + ' – ' + mb(file.size);
+    const bSave = document.createElement('button');
+    bSave.textContent = 'Teilen / Sichern';
+    bSave.onclick = async () => {
+      const f = new File([file], it.name, { type: 'video/mp4' });
+      if (navigator.canShare && navigator.canShare({ files: [f] })) {
+        try { await navigator.share({ files: [f] }); return; } catch (e) { if (e.name === 'AbortError') return; log('Teilen ging nicht: ' + e.message); }
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(f);
+      a.download = it.name;
+      a.click();
+    };
+    const bDel = document.createElement('button');
+    bDel.textContent = 'Löschen';
+    bDel.onclick = async () => {
+      if (bDel.textContent !== 'Wirklich löschen?') { bDel.textContent = 'Wirklich löschen?'; return; }
+      await it.del();
+      listFiles();
+      showFree();
+    };
+    row.append(label, bSave, bDel);
+    box.appendChild(row);
+  }
+}
+
+fillCodecs();
+listFiles();
+log('Bereit. Tippe auf „Karte verbinden“.');
+}
+</script>
+</body>
+</html>
